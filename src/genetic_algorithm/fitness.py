@@ -29,6 +29,46 @@ _CITY_CACHE: dict[tuple[str, int], tuple[dict[frozenset, bool], dict, float, int
 _RAIL_CACHE: dict[str, nx.Graph] = {}
 _CACHE_LOCK = threading.Lock()
 
+def road_reference(graph_of_stops: nx.MultiDiGraph):
+    """Road inputs for coverage and redundancy, plus the transport-stop count.
+
+    Returns ``(allowed_edge, edge_len, total_network_distance, n_transport_nodes)``.
+    Road classes come from ``FILTER_OPTIONS`` and junction edges are skipped.
+    The EDA baseline calls this too, so the existing network is scored against
+    the same road rules as the GA's networks.
+    """
+    allowed_edge: dict[frozenset, bool] = {}
+    edge_len: dict = {}
+    total_network_distance = 0.0
+
+    for u, v, _, data in graph_of_stops.edges(keys=True, data=True):
+        if data.get("junction") is not None:
+            continue
+        hw = data.get("highway")
+        allowed = (
+            any(h in FILTER_OPTIONS for h in hw)
+            if isinstance(hw, list)
+            else (hw in FILTER_OPTIONS)
+        )
+
+        length = data.get("length", 0.0)
+        segment = frozenset((u, v))
+        if segment not in allowed_edge:
+            allowed_edge[segment] = allowed
+            edge_len[segment] = length
+            if allowed:
+                total_network_distance += length
+        elif allowed and not allowed_edge[segment]:
+            allowed_edge[segment] = True
+            total_network_distance += length
+
+        edge_len[(u, v)] = length
+        edge_len[(v, u)] = length
+
+    n_transport_nodes = sum(1 for _, d in graph_of_stops.nodes(data=True) if d.get("isTranspo"))
+    return allowed_edge, edge_len, total_network_distance, n_transport_nodes
+
+
 def _get_city_stats(city_name: str, graph_of_stops: nx.MultiDiGraph):
     key = (city_name, id(graph_of_stops))
     if key in _CITY_CACHE:
@@ -37,43 +77,7 @@ def _get_city_stats(city_name: str, graph_of_stops: nx.MultiDiGraph):
     with _CACHE_LOCK:
         if key in _CITY_CACHE:
             return _CITY_CACHE[key]
-
-        allowed_edge: dict[frozenset, bool] = {}
-        edge_len: dict = {}
-        total_network_distance = 0.0
-
-        for u, v, _, data in graph_of_stops.edges(keys=True, data=True):
-            if data.get("junction") is not None:
-                continue
-            hw = data.get("highway")
-            allowed = (
-                any(h in FILTER_OPTIONS for h in hw)
-                if isinstance(hw, list)
-                else (hw in FILTER_OPTIONS)
-            )
-
-            length = data.get("length", 0.0)
-            segment = frozenset((u, v))
-            if segment not in allowed_edge:
-                allowed_edge[segment] = allowed
-                edge_len[segment] = length
-                if allowed:
-                    total_network_distance += length
-            elif allowed and not allowed_edge[segment]:
-                allowed_edge[segment] = True
-                total_network_distance += length
-
-            edge_len[(u, v)] = length
-            edge_len[(v, u)] = length
-
-        n_transport_nodes = sum(1 for _, d in graph_of_stops.nodes(data=True) if d.get("isTranspo"))
-
-        _CITY_CACHE[key] = (
-            allowed_edge,
-            edge_len,
-            total_network_distance,
-            n_transport_nodes,
-        )
+        _CITY_CACHE[key] = road_reference(graph_of_stops)
         return _CITY_CACHE[key]
 
 
@@ -269,69 +273,19 @@ def fitness_user_cost(
     jeep_transfer_m: float = JEEP_TRANSFER_MAX_M,
     rail_transfer_m: float = RAIL_TRANSFER_MAX_M,
 ) -> float:
-  rail = rail_graph if rail_graph is not None else get_rail_graph()
-
-  if not network.routes:
-    return INVALID_NETWORK_COST
-
-  od = []
-  seen = set()
-  for route in network.routes:
-    for conn in route.route:
-      if not conn:
-        continue
-      for end in (conn[0], conn[-1]):
-        if end not in seen:
-          seen.add(end)
-          od.append(end)
-
-  rail_coords: dict = {}
-  if city is not None:
-    station_xyz = {}
-    for line, info in _LINES.items():
-      for name, la, lo in info["stations"]:
-        station_xyz[(line, name)] = (la, lo)
-    for pair in rail_stations_for(city):
-      if pair in station_xyz and pair not in seen:
-        seen.add(pair)
-        od.append(pair)
-        rail_coords[pair] = station_xyz[pair]
-
-  if not od:
-    return INVALID_NETWORK_COST
-
-  out = rl.cost_matrix(
+  # One implementation of Z_user. The EDA version returns the same figure plus
+  # the per-trip details, so the GA and the baseline cannot drift apart.
+  return eda_fitness_user_cost(
     network,
     graph_of_stops,
-    rail,
-    od,
+    population_gdf,
+    catchment_m=catchment_m,
     theta=theta,
+    rail_graph=rail_graph,
+    city=city,
     jeep_transfer_m=jeep_transfer_m,
     rail_transfer_m=rail_transfer_m,
   )
-  T, M = out[0], out[1]
-
-  C = origin_population(
-    graph_of_stops, od, population_gdf, catchment_m, rail_coords=rail_coords, city=city
-  )
-  c = np.array([C[n] for n in od], dtype=float)
-
-  if c.sum() <= 0:
-    return INVALID_NETWORK_COST
-
-  reachable = np.isfinite(T)
-
-  if not reachable.any():
-    return INVALID_NETWORK_COST
-
-  # T excludes theta (route_layer subtracts it per path), so the generalised cost the objective sums is T + theta*M.
-  generalised = T + theta * M
-  finite_gen = generalised[reachable]
-
-  penalty = float(finite_gen.max()) + theta
-  cost = np.where(reachable, generalised, penalty)
-
-  return float((c[:, None] * cost).sum())
 
 def eda_fitness_user_cost(
     network: Network,

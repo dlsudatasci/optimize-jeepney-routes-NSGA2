@@ -21,7 +21,8 @@ from genetic_algorithm.fitness import (
     compute_external_connectivity, compute_internal_connectivity,
     compute_redundancy, compute_robustness, compute_vulnerability,
     efficiency_inputs, fitness_capex_cost, fitness_network_efficiency,
-    eda_fitness_user_cost, get_network_coverage, normalize_vul_rob)
+    eda_fitness_user_cost, get_network_coverage, normalize_vul_rob,
+    road_reference)
 
 from analysis.descriptive import describe_network
 from analysis.original_network import (
@@ -44,6 +45,31 @@ ROBUSTNESS_REPEATS = 30
 #: Component names reported for every network, in the order they are shown.
 COMPONENTS = ("Coverage", "Internal Connectivity", "External Connectivity",
               "Vulnerability", "Robustness", "Redundancy")
+
+
+def directed_coverage(road_graph, arcs, edge_len):
+    """Share of allowed road length covered, counting each direction separately.
+
+    The IRSG stop graph splits the two directions of a road at different stop
+    nodes, so the GA's ``get_network_coverage`` already counts each direction
+    on its own there. On the existing network's road graph the same function
+    merges the two directions. This puts both on the directed basis so their
+    coverage can be compared.
+    """
+    from config.config import FILTER_OPTIONS
+
+    def allowed(highway):
+        if isinstance(highway, list):
+            return any(h in FILTER_OPTIONS for h in highway)
+        return highway in FILTER_OPTIONS
+
+    allowed_arcs = {}
+    for u, v, data in road_graph.edges(data=True):
+        if data.get("junction") is None and allowed(data.get("highway")):
+            allowed_arcs[(u, v)] = data.get("length", 0.0)
+    total = sum(allowed_arcs.values())
+    covered = sum(edge_len[frozenset(arc)] for arc in arcs if arc in allowed_arcs)
+    return 0.0 if total <= 0 else covered / total
 
 
 def robustness_spread(network, adjacency, repeats=ROBUSTNESS_REPEATS):
@@ -133,6 +159,12 @@ def evaluate_network(network, weights, total_potential_transport_nodes,
         "Redundancy": compute_redundancy(edge_len, arcs),
     }
 
+    if graph_of_stops is not None:
+        directed = directed_coverage(graph_of_stops, arcs, edge_len)
+        result["Coverage (directed)"] = directed
+        result["Z_efficiency (directed coverage)"] = efficiency + (
+            weights["w_cov"] * (directed - result["Coverage"]) / sum(weights.values()))
+
     if graph_of_stops is not None and population_gdf is not None and city is not None:
         user_cost, user_details = eda_fitness_user_cost(
             network, graph_of_stops, population_gdf,
@@ -178,6 +210,26 @@ def evaluate_network(network, weights, total_potential_transport_nodes,
     return result
 
 
+def ga_stop_graph(city):
+    """The IRSG stop graph the city's GA run was scored on."""
+    import pickle
+    from pathlib import Path
+
+    from config.config import N_NETWORKS, N_ROUTES, STOP_MIN, WALKING_DISTANCES, WD_TO_USE
+    from utils.route_utils import make_run_tag
+
+    tag = make_run_tag(WALKING_DISTANCES[WD_TO_USE], STOP_MIN, N_ROUTES[city], N_NETWORKS)
+    path = (Path(__file__).resolve().parents[2] / "data" / "initial_route_sets"
+            / city / f"{city}_stops{tag}.pkl")
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+def ga_transport_denominator(city):
+    """``N_e`` exactly as the GA computed it: transport stops in its stop graph."""
+    return road_reference(ga_stop_graph(city))[3]
+
+
 def evaluate_city(city, weights, descriptive=True):
     """Load a city's existing network and score it.
 
@@ -188,8 +240,14 @@ def evaluate_city(city, weights, descriptive=True):
     from analysis.catchment import POPULATION_DIR
 
     network, stop_graph = load_original_network(city)
-    total_network_distance, allowed_edge, edge_len = build_road_reference(stop_graph)
-    total_potential_transport_nodes = count_transport_amenities(city)
+    # Fitness uses the GA's road rules (FILTER_OPTIONS, junctions skipped) via
+    # the same function the GA calls. The EDA's own reference, which also
+    # allows residential roads, is kept for the descriptive overlap figures.
+    allowed_edge, edge_len, total_network_distance, _ = road_reference(stop_graph)
+    eda_edge_len = build_road_reference(stop_graph)[2]
+    # N_e is a city constant. The GA took it from the IRSG stop graph, so the
+    # baseline takes the same number rather than the raw amenity count.
+    total_potential_transport_nodes = ga_transport_denominator(city)
     population_gdf = pd.read_csv(
         POPULATION_DIR / f"{city.lower()}-population-polygon.csv")
 
@@ -198,11 +256,13 @@ def evaluate_city(city, weights, descriptive=True):
         row.update(describe_network(network))
 
     row["Allowed Road Length (km)"] = total_network_distance / 1000
+    row["N_e (GA transport stops)"] = total_potential_transport_nodes
+    row["N_e (raw transport amenities)"] = count_transport_amenities(city)
     row.update(evaluate_network(
         network, weights, total_potential_transport_nodes,
         total_network_distance, allowed_edge, edge_len,
         graph_of_stops=stop_graph, population_gdf=population_gdf, city=city))
-    row.update(overlap_profile(network, edge_len))
+    row.update(overlap_profile(network, eda_edge_len))
     row.update(stop_class_profile(network))
     return row
 
