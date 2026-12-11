@@ -101,14 +101,25 @@ def fitness_score(
     return np.array([z_user, z_capex, z_efficiency]), violation # min, min, max
 
 
-def fitness_network_efficiency(
-    network: Network,
-    weights: dict[str, float],
-    total_potential_transport_nodes: int,
-    total_network_distance: float,
-    allowed_edge: dict[frozenset, bool],
-    edge_len: dict[frozenset, float],
-) -> float:
+def efficiency_inputs(network: Network, edge_len: dict[frozenset, float]):
+  """The three structures every efficiency component needs.
+
+  Returns ``(route_stops, arcs, adjacency)``:
+
+  * ``route_stops`` -- the stops each route touches, for the connectivity terms
+  * ``arcs`` -- which routes run over each road arc, for coverage and redundancy
+  * ``adjacency`` -- the undirected graph as a boolean sparse matrix, for the
+    vulnerability and robustness removal loops
+
+  Each component takes these precomputed so that scoring one network builds
+  them once rather than six times. They are expensive enough that it matters:
+  the adjacency matrix alone is O(edges).
+
+  It is a function rather than inline code in
+  :func:`fitness_network_efficiency` because the analysis side needs the same
+  three to report the components individually beside the composite, and two
+  copies of this would drift.
+  """
   route_stops = {}
   for route in network.routes:
       stops = route_stops.get(route.route_id)
@@ -146,6 +157,19 @@ def fitness_network_efficiency(
               cols.append(i)
 
   adjacency = csr_matrix((np.ones(len(rows), dtype=bool), (rows, cols)), shape=(len(nodes), len(nodes)))
+
+  return route_stops, arcs, adjacency
+
+
+def fitness_network_efficiency(
+    network: Network,
+    weights: dict[str, float],
+    total_potential_transport_nodes: int,
+    total_network_distance: float,
+    allowed_edge: dict[frozenset, bool],
+    edge_len: dict[frozenset, float],
+) -> float:
+  route_stops, arcs, adjacency = efficiency_inputs(network, edge_len)
 
   internal_connectivity = compute_internal_connectivity(
     network,

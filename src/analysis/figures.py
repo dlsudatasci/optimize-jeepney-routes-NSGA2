@@ -270,7 +270,11 @@ def plot_degree_vs_catchment(samples, path=None):
     The CapEx model sizes a stop from its degree, which only makes sense if the
     two move together. One panel per city, with the correlation stated.
     """
-    fig, axes = plt.subplots(1, len(samples), figsize=(5.5 * len(samples), 4.5),
+    # Taller than it is wide per panel, because this figure goes in a slide's
+    # side column. At 5.5 x 4.5 the three panels came out 3.7:1 overall, which
+    # scaled to about 190 px of height in a 700 px column -- unreadable. 4.4 x
+    # 6.0 gives roughly 2.2:1, so each panel still has room for its scatter.
+    fig, axes = plt.subplots(1, len(samples), figsize=(4.4 * len(samples), 6.0),
                              squeeze=False)
     for ax, (city, (degrees, population)) in zip(axes[0], samples.items()):
         degrees = np.asarray(degrees)
@@ -289,7 +293,10 @@ def plot_degree_vs_catchment(samples, path=None):
         ax.set_xlabel("stop degree")
         ax.set_ylabel("residents apportioned to the stop")
 
-    fig.suptitle("Stop degree does not track the residents around a stop")
+    # A title says what is plotted. The conclusion -- that these do not track
+    # each other -- belongs to whoever reads the panels, and putting it in the
+    # title tells a reader what to see before they have looked.
+    fig.suptitle("Stop degree against residents apportioned to the stop")
     return _save(fig, path)
 
 
@@ -319,6 +326,29 @@ def plot_catchment_overlap(rows, path=None):
     return _save(fig, path)
 
 
+#: Reader-facing names for the three sizing rules. The keys are the column
+#: names ``eda_design_inputs.csv`` carries, which describe the computation --
+#: "sized by degree, config thresholds" says what the code did. In a chart
+#: legend the reader needs what the rule sorts on instead.
+#: Matched on prefix, because the catchment key carries the boarding rate in
+#: it -- "sized to catchment, 5% board in peak hour" -- and that rate is a
+#: variable in the notebook. A changed rate must not silently drop the legend
+#: back to the raw column name.
+RULE_LABELS = (
+    ("sized by degree, config thresholds", "By routes at the stop"),
+    ("sized by degree, per-city terciles", "By routes, per city"),
+    ("sized to catchment", "By people nearby"),
+)
+
+
+def rule_label(column):
+    """The reader-facing name for a sizing-rule column."""
+    for prefix, label in RULE_LABELS:
+        if column.startswith(prefix):
+            return label
+    return column
+
+
 def plot_capex_options(options, budget=None, path=None):
     """Cost of the existing stops under each candidate sizing rule.
 
@@ -337,7 +367,8 @@ def plot_capex_options(options, budget=None, path=None):
     for index, rule in enumerate(rules):
         values = [options[city][rule] / 1e6 for city in cities]
         offset = (index - (len(rules) - 1) / 2) * width
-        bars = ax.bar(positions + offset, values, width, label=rule)
+        bars = ax.bar(positions + offset, values, width,
+                      label=rule_label(rule))
         ax.bar_label(bars, fmt="%.0f", fontsize=8, padding=2)
 
     if budget is not None:
@@ -376,7 +407,8 @@ def plot_stop_spacing(spacings, walking_distances, path=None):
 
     ax.set_ylabel("metres between consecutive stops on a route")
     ax.set_ylim(0, max(walking_distances) * 1.25)
-    ax.set_title("Real stop spacing against the spacing the generator imposes")
+    ax.set_title("Distance between consecutive stops, against the "
+                 "configured walking distances")
     ax.legend(fontsize=8)
     return _save(fig, path)
 
@@ -397,7 +429,7 @@ def plot_stop_basis(rows, path=None):
     left.set_yscale("log")
     left.set_xticks(positions, cities)
     left.set_ylabel("stops the optimiser may choose from (log)")
-    left.set_title("How many stops")
+    left.set_title("Stop count")
     left.legend(fontsize=8)
 
     for offset, key, label in ((-width / 2, "Sakay Reach", "Sakay stops"),
@@ -410,8 +442,8 @@ def plot_stop_basis(rows, path=None):
     right.set_xticks(positions, cities)
     right.set_ylim(0, 1.12)
     right.set_ylabel("share of city population within reach")
-    right.set_title("What that buys in reach")
+    right.set_title("Population reached at 500 m")
     right.legend(fontsize=8)
 
-    fig.suptitle("A dense candidate pool costs an order of magnitude for a few points of reach")
+    fig.suptitle("Stop count and population reached, by candidate stop basis")
     return _save(fig, path)

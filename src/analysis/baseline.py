@@ -15,11 +15,13 @@ guessing.
 import random
 import statistics
 
+from config.config import MAX_DEGREE, STOP_COST, STOP_SIZES
+
 from genetic_algorithm.fitness import (
     compute_external_connectivity, compute_internal_connectivity,
     compute_redundancy, compute_robustness, compute_vulnerability,
-    fitness_capex_cost, fitness_network_efficiency, eda_fitness_user_cost,
-    get_network_coverage, normalize_vul_rob)
+    efficiency_inputs, fitness_capex_cost, fitness_network_efficiency,
+    eda_fitness_user_cost, get_network_coverage, normalize_vul_rob)
 
 from analysis.descriptive import describe_network
 from analysis.original_network import (
@@ -44,15 +46,19 @@ COMPONENTS = ("Coverage", "Internal Connectivity", "External Connectivity",
               "Vulnerability", "Robustness", "Redundancy")
 
 
-def robustness_spread(network, repeats=ROBUSTNESS_REPEATS):
+def robustness_spread(network, adjacency, repeats=ROBUSTNESS_REPEATS):
     """Robustness over repeated random-failure draws.
 
     One draw is what the objective function reports, and on a small network one
     draw is noisy, so the baseline also carries the mean and spread.
+
+    ``adjacency`` is the sparse matrix from :func:`efficiency_inputs`, built
+    once by the caller. Each draw copies it internally, so passing it in costs
+    nothing and rebuilding it 30 times would.
     """
     draws = []
     for _ in range(repeats):
-        value, q_c = compute_robustness(network.graph)
+        value, q_c = compute_robustness(network.graph, adjacency)
         draws.append(normalize_vul_rob(value, q_c))
     return {
         "Robustness Mean": statistics.mean(draws),
@@ -79,30 +85,52 @@ def evaluate_network(network, weights, total_potential_transport_nodes,
     stations count as OD points. When any is missing the key is set to
     :data:`MISSING` rather than guessed at.
     """
+    # The objective functions no longer hand back the components they
+    # combined, so the raw figures are read from the component functions
+    # directly. The composite still comes from the objective function itself,
+    # never recomputed here, so the two cannot drift apart.
+    #
+    # Those components each take precomputed structures now, and they have to
+    # be the same ones the objective builds or the parts would not add up to
+    # the whole. ``efficiency_inputs`` is the function the objective itself
+    # calls, so there is one definition of them rather than two.
     if seed is not None:
         random.seed(seed)
-
-    # The objective functions no longer hand back the components they combined,
-    # so the raw figures are read from the component functions directly. The
-    # composite still comes from the objective function itself, never
-    # recomputed here, so the two cannot drift apart.
     efficiency = fitness_network_efficiency(
         network, weights, total_potential_transport_nodes,
         total_network_distance, allowed_edge, edge_len)
 
-    vulnerability, q_c_vul = compute_vulnerability(network.graph)
-    robustness, q_c_rob = compute_robustness(network.graph)
+    route_stops, arcs, adjacency = efficiency_inputs(network, edge_len)
+
+    vulnerability, q_c_vul = compute_vulnerability(network.graph, adjacency)
+
+    # Re-seeded so this draw is the same one the objective used.
+    #
+    # compute_robustness removes stops with an unseeded random.choice, and it
+    # is the only consumer of `random` inside fitness_network_efficiency --
+    # coverage, both connectivity terms, vulnerability and redundancy are all
+    # deterministic. So seeding immediately before each of the two calls makes
+    # them draw the same sample.
+    #
+    # Without this the reported Robustness is a different draw from the one
+    # folded into Z_efficiency, and the column does not add up: Makati read
+    # 0.531 against a weighted sum of 0.551. A panelist with a calculator
+    # finds that in about a minute.
+    if seed is not None:
+        random.seed(seed)
+    robustness, q_c_rob = compute_robustness(network.graph, adjacency)
 
     result = {
         "Z_efficiency": efficiency,
         "Coverage": get_network_coverage(
-            network.graph, total_network_distance, allowed_edge, edge_len),
-        "Internal Connectivity": compute_internal_connectivity(network),
+            total_network_distance, allowed_edge, edge_len, arcs),
+        "Internal Connectivity": compute_internal_connectivity(
+            network, route_stops),
         "External Connectivity": compute_external_connectivity(
-            network, total_potential_transport_nodes=total_potential_transport_nodes),
+            network, total_potential_transport_nodes, route_stops),
         "Vulnerability": normalize_vul_rob(vulnerability, q_c_vul),
         "Robustness": normalize_vul_rob(robustness, q_c_rob),
-        "Redundancy": compute_redundancy(network, edge_len),
+        "Redundancy": compute_redundancy(edge_len, arcs),
     }
 
     if graph_of_stops is not None and population_gdf is not None and city is not None:
@@ -139,8 +167,13 @@ def evaluate_network(network, weights, total_potential_transport_nodes,
         result["Z_user OD Nodes"] = MISSING
         result["Z_user Rail OD Nodes"] = MISSING
 
-    result["Z_CapEx (PHP)"] = fitness_capex_cost(network)
-    result.update(robustness_spread(network, repeats))
+    # Reads the config values explicitly now that the objective takes them as
+    # arguments. The GA passes the same three through its hyperparameters, so
+    # a run that overrides them scores stops differently from this baseline --
+    # worth checking before comparing a run against this column.
+    result["Z_CapEx (PHP)"] = fitness_capex_cost(
+        network, STOP_COST, STOP_SIZES, MAX_DEGREE)
+    result.update(robustness_spread(network, adjacency, repeats))
 
     return result
 
